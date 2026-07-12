@@ -1,0 +1,10 @@
+__pycache__
+*.pyc
+*.pyo
+output/
+*.mp4
+*.avi
+*.mov
+.DS_Store
+hf_cache/
+*.safetensors
