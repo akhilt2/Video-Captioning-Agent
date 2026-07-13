@@ -1,7 +1,7 @@
 import json
 import re
 import logging
-import gc
+import os
 
 import torch
 from transformers import AutoProcessor, AutoModelForMultimodalLM
@@ -20,13 +20,16 @@ def get_device():
     global _device
     if _device is not None:
         return _device
-    if torch.cuda.is_available():
+
+    if torch.cuda.is_available() and torch.cuda.device_count() > 0:
         _device = torch.device("cuda")
-    elif torch.backends.mps.is_available():
-        _device = torch.device("mps")
+        logger.info("Using CUDA/ROCm GPU: %s", torch.cuda.get_device_name(0))
+    elif hasattr(torch, 'version') and getattr(torch.version, 'hip', None):
+        _device = torch.device("cuda")
+        logger.info("Using ROCm HIP GPU (hip=%s)", torch.version.hip)
     else:
         _device = torch.device("cpu")
-    logger.info("Using device: %s", _device)
+        logger.warning("WARNING: No GPU detected, falling back to CPU. This will be very slow.")
     return _device
 
 
@@ -44,32 +47,40 @@ def load_model():
         "low_cpu_mem_usage": True,
         "dtype": torch.bfloat16,
     }
+
     if device.type == "cuda":
         kwargs["device_map"] = "auto"
-        free_mem = torch.cuda.mem_get_info()[0]
-        total_mem = torch.cuda.mem_get_info()[1]
-        logger.info("GPU memory: %.1f GB free / %.1f GB total", free_mem / 1e9, total_mem / 1e9)
-        max_memory = {0: f"{int(free_mem * 0.92 / 1e9)}GiB", "cpu": "60GiB"}
-        kwargs["max_memory"] = max_memory
-    elif device.type == "cpu":
+        try:
+            free_mem = torch.cuda.mem_get_info()[0]
+            total_mem = torch.cuda.mem_get_info()[1]
+            logger.info("GPU memory: %.1f GB free / %.1f GB total", free_mem / 1e9, total_mem / 1e9)
+            max_memory = {0: f"{int(free_mem * 0.90 / 1e9)}GiB", "cpu": "40GiB"}
+            kwargs["max_memory"] = max_memory
+        except Exception as e:
+            logger.warning("Could not get GPU memory info: %s", e)
+    else:
         kwargs["device_map"] = "cpu"
+        logger.warning("Loading model on CPU - inference will be extremely slow")
 
     if config.HF_TOKEN:
         kwargs["token"] = config.HF_TOKEN
 
-    _processor = AutoProcessor.from_pretrained(config.MODEL_ID, trust_remote_code=True,
-                                                token=config.HF_TOKEN if config.HF_TOKEN else None)
-
-    _model = AutoModelForMultimodalLM.from_pretrained(
-        config.MODEL_ID, **kwargs
+    _processor = AutoProcessor.from_pretrained(
+        config.MODEL_ID, trust_remote_code=True,
+        token=config.HF_TOKEN if config.HF_TOKEN else None
     )
+
+    _model = AutoModelForMultimodalLM.from_pretrained(config.MODEL_ID, **kwargs)
     _model.eval()
 
     logger.info("Model loaded successfully")
     if device.type == "cuda":
-        allocated = torch.cuda.memory_allocated() / 1e9
-        reserved = torch.cuda.memory_reserved() / 1e9
-        logger.info("VRAM allocated: %.1f GB, reserved: %.1f GB", allocated, reserved)
+        try:
+            allocated = torch.cuda.memory_allocated() / 1e9
+            reserved = torch.cuda.memory_reserved() / 1e9
+            logger.info("VRAM allocated: %.1f GB, reserved: %.1f GB", allocated, reserved)
+        except Exception:
+            pass
 
     return _model, _processor
 
